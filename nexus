@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+VERSION=0.3.0
+export PATH="$HOME/.local/bin:$PATH"
+BASE="${XDG_DATA_HOME:-$HOME/.local/share}/nexus"
+export PLATFORMIO_CORE_DIR="$BASE/platformio"
+ESP_URL=https://espressif.github.io/arduino-esp32/package_esp32_index.json
+ESP8266_URL=https://arduino.esp8266.com/stable/package_esp8266com_index.json
+CORE=(base-devel git python python-pipx python-pip python-pyserial cmake ninja gdb ccache pkgconf)
+DEBUG=(openocd avrdude dfu-util minicom picocom usbutils libusb hidapi libftdi)
+SIGNAL=(sigrok-cli pulseview i2c-tools)
+PCB=(kicad)
+DESKTOP=(qt6-base qt6-declarative qt6-svg qt6-tools qt6-wayland)
+KERNEL=(base-devel git bc cpio pahole perl python rust clang llvm lld flex bison openssl libelf kmod)
+fail(){ echo "[!] $*" >&2; exit 1; }
+need(){ command -v "$1" >/dev/null || fail "Missing tool: $1"; }
+normal(){ [[ $EUID != 0 ]] || fail 'Run development installations as a normal user, not root.'; }
+packages(){
+  need pacman
+  local p; local -a missing=()
+  for p in "$@"; do pacman -Q "$p" >/dev/null 2>&1 || missing+=("$p"); done
+  ((${#missing[@]})) || return 0
+  printf '[*] Missing system packages: %s\n' "${missing[*]}"
+  for p in "${missing[@]}"; do pacman -Si "$p" >/dev/null 2>&1 || fail "Package unavailable in current repository database: $p (check repository configuration)"; done
+  need sudo
+  # Never refresh only the package databases or silently upgrade the OS.
+  sudo pacman -S --needed -- "${missing[@]}"
+}
+pytool(){
+  local name=$1
+  if [[ ! -x "$BASE/venv/$name/bin/python" ]]; then python3 -m venv "$BASE/venv/$name"; fi
+  "$BASE/venv/$name/bin/python" -m pip install "$name"
+}
+pio(){ "$BASE/venv/platformio/bin/pio" "$@"; }
+board_config(){
+  case "$1" in
+    esp32) echo 'espressif32 esp32dev arduino';;
+    esp32-s2) echo 'espressif32 esp32-s2-saola-1 arduino';;
+    esp32-s3|display|tft|lovyan|oled|touchscreen|touch-capacitive|wireless|sensors) echo 'espressif32 esp32-s3-devkitc-1 arduino';;
+    esp32-c3) echo 'espressif32 esp32-c3-devkitm-1 arduino';;
+    esp32-c6) echo 'espressif32 esp32-c6-devkitc-1 espidf';;
+    esp8266) echo 'espressif8266 nodemcuv2 arduino';;
+    avr) echo 'atmelavr uno arduino';;
+    stm32) echo 'ststm32 nucleo_f401re arduino';;
+    rp2040) echo 'raspberrypi pico arduino';;
+    *) fail "Unknown board profile: $1";;
+  esac
+}
+new_project(){
+  local profile=$1 dest=$2 plat board framework
+  local cfg; cfg=$(board_config "$profile") || return 1
+  read -r plat board framework <<< "$cfg"
+  [[ ! -e "$dest/platformio.ini" && ! -e "$dest/src/main.cpp" && ! -e "$dest/src/main.c" ]] || fail "Project already exists: $dest"
+  if [[ -d "$dest" && -n $(ls -A -- "$dest") ]]; then fail "Directory is not empty: $dest"; fi
+  mkdir -p "$dest/src"
+  printf '[env:%s]\nplatform = %s\nboard = %s\nframework = %s\nmonitor_speed = 115200\n' "$profile" "$plat" "$board" "$framework" > "$dest/platformio.ini"
+  case "$profile" in
+    display) printf 'lib_deps =\n    moononournation/GFX Library for Arduino\n    lvgl/lvgl\n    adafruit/Adafruit GFX Library\n    olikraus/U8g2\n' >> "$dest/platformio.ini";;
+    tft) printf 'lib_deps =\n    bodmer/TFT_eSPI\n' >> "$dest/platformio.ini";;
+    lovyan) printf 'lib_deps =\n    lovyan03/LovyanGFX\n' >> "$dest/platformio.ini";;
+    oled) printf 'lib_deps =\n    olikraus/U8g2\n    adafruit/Adafruit SSD1306\n' >> "$dest/platformio.ini";;
+    touch-capacitive) printf 'lib_deps =\n    adafruit/Adafruit FT6206 Library\n' >> "$dest/platformio.ini";;
+    touchscreen) printf 'lib_deps =\n    paulstoffregen/XPT2046_Touchscreen\n    lvgl/lvgl\n' >> "$dest/platformio.ini";;
+    wireless) printf 'lib_deps =\n    jgromes/RadioLib\n    h2zero/NimBLE-Arduino\n    adafruit/Adafruit PN532\n' >> "$dest/platformio.ini";;
+    sensors) printf 'lib_deps =\n    adafruit/Adafruit BME280 Library\n    adafruit/Adafruit NeoPixel\n    bblanchon/ArduinoJson\n' >> "$dest/platformio.ini";;
+  esac
+  if [[ $framework == espidf ]]; then
+    cat > "$dest/CMakeLists.txt" <<'EOF'
+cmake_minimum_required(VERSION 3.16)
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+project(nexus_demo)
+EOF
+    echo 'idf_component_register(SRCS "main.c" INCLUDE_DIRS ".")' > "$dest/src/CMakeLists.txt"
+    printf '#include <stdio.h>\nvoid app_main(void) { printf("Snake Nexus\\n"); }\n' > "$dest/src/main.c"
+  else
+    cat > "$dest/src/main.cpp" <<'EOF'
+#include <Arduino.h>
+void setup() { Serial.begin(115200); Serial.println("Snake Nexus Development"); }
+void loop() { delay(1000); }
+EOF
+  fi
+  printf '[+] Created %s (generic board; confirm pinout, flash, PSRAM and drivers before upload)\n' "$dest"
+}
+install_board(){
+  local name=$1 dest="$BASE/projects/$1"
+  [[ -f "$dest/platformio.ini" ]] || new_project "$name" "$dest"
+  pio pkg install -d "$dest"
+  echo "[+] Project dependencies resolved: $dest"
+}
+arduino(){
+  arduino-cli core update-index --additional-urls "$ESP_URL,$ESP8266_URL"
+  local core
+  for core in esp32:esp32 esp8266:esp8266 arduino:avr arduino:samd; do
+    arduino-cli core install "$core" --additional-urls "$ESP_URL,$ESP8266_URL"
+  done
+}
+idf(){
+  local tag=${1:-} dest
+  [[ $tag =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || fail 'Specify ESP-IDF release tag, e.g. nexus install esp-idf v5.5.2'
+  dest="$BASE/esp-idf/$tag"
+  mkdir -p "$(dirname "$dest")"
+  if [[ ! -e "$dest" ]]; then
+    git clone --recursive --branch "$tag" https://github.com/espressif/esp-idf.git "$dest"
+  fi
+  [[ -x "$dest/install.sh" ]] || fail 'ESP-IDF checkout incomplete'
+  "$dest/install.sh" all
+  printf 'Activate: source %q\n' "$dest/export.sh"
+}
+help_text(){ cat <<'EOF'
+NEXUS DEVELOPMENT MANAGER v0.3.0
+nexus install <profile>
+  esp32 esp32-s2 esp32-s3 esp32-c3 esp32-c6 esp8266
+  platformio esptool arduino avr stm32 rp2040
+  display tft lovyan oled touchscreen touch-capacitive wireless sensors embedded
+  debugging pcb signal cpp python rust qt kernel
+  esp-idf <release-tag> | all <ESP-IDF-release-tag>
+nexus new <board-profile> <directory>
+nexus pio <arguments> | nexus esptool <arguments>
+nexus build <project-dir> [environment]
+nexus doctor | nexus devices | nexus list | nexus version
+nexus packages    Print system dependency manifest
+EOF
+}
+case "${1:-help}" in
+  install)
+    normal; profile=${2:-}; mkdir -p "$BASE"
+    case "$profile" in
+      platformio) packages "${CORE[@]}"; pytool platformio;;
+      esptool) packages python; pytool esptool;;
+      esp|esp32|esp32-s2|esp32-s3|esp32-c3|esp32-c6|esp8266|avr|stm32|rp2040|display|tft|lovyan|oled|touchscreen|touch-capacitive|wireless|sensors|embedded|all)
+        [[ $profile != esp ]] || profile=esp32
+        if [[ $profile == all ]]; then [[ ${3:-} =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || fail 'Usage: nexus install all <ESP-IDF-release-tag>'; fi
+        if [[ $profile == all ]]; then
+          packages "${CORE[@]}" "${DEBUG[@]}" "${SIGNAL[@]}" "${PCB[@]}" "${DESKTOP[@]}" "${KERNEL[@]}" arduino-cli gperf wget
+        elif [[ $profile == embedded ]]; then
+          packages "${CORE[@]}" "${DEBUG[@]}" arduino-cli
+        else packages "${CORE[@]}"; fi
+        pytool platformio; pytool esptool
+        if [[ $profile == embedded || $profile == all ]]; then
+          for b in esp32 esp32-s2 esp32-s3 esp32-c3 esp32-c6 esp8266 avr stm32 rp2040 display tft lovyan oled touchscreen touch-capacitive wireless sensors; do install_board "$b"; done
+          arduino
+          if [[ $profile == all ]]; then idf "$3"; fi
+        else install_board "$profile"; fi;;
+      arduino) packages arduino-cli git; arduino;;
+      esp-idf) packages "${CORE[@]}" flex bison gperf wget dfu-util libusb; idf "${3:-}";;
+      debugging) packages "${DEBUG[@]}";;
+      pcb) packages "${PCB[@]}";;
+      signal) packages "${SIGNAL[@]}";;
+      cpp) packages "${CORE[@]}" clang llvm lld;;
+      python) packages python python-pip python-pipx python-pyserial;;
+      rust) packages rust;;
+      qt) packages "${CORE[@]}" "${DESKTOP[@]}";;
+      kernel) packages "${KERNEL[@]}";;
+      *) fail 'Unknown profile. Run nexus help';;
+    esac
+    echo '[+] Requested installation commands completed; hardware validation not performed.';;
+  new) normal; [[ $# == 3 ]] || fail 'Usage: nexus new <profile> <directory>'; new_project "$2" "$3";;
+  pio) normal; shift; pio "$@";;
+  esptool) normal; shift; "$BASE/venv/esptool/bin/python" -m esptool "$@";;
+  build) normal; [[ $# == 2 || $# == 3 ]] || fail 'Usage: nexus build <project-dir> [environment]'; args=(-d "$2"); if [[ $# == 3 ]]; then args+=(-e "$3"); fi; pio run "${args[@]}";;
+  doctor)
+    for t in python3 pipx git gcc g++ cmake ninja gdb arduino-cli openocd avrdude dfu-util minicom picocom rustc kicad sigrok-cli; do
+      if command -v "$t" >/dev/null; then printf '%-20s AVAILABLE\n' "$t"; else printf '%-20s NOT FOUND\n' "$t"; fi
+    done
+    for t in platformio esptool; do
+      if [[ -x "$BASE/venv/$t/bin/python" ]] && "$BASE/venv/$t/bin/python" -m pip show "$t" >/dev/null 2>&1; then echo "$t: installed in Nexus"; else echo "$t: not installed in Nexus"; fi
+    done;;
+  devices) shopt -s nullglob; ports=(/dev/ttyUSB* /dev/ttyACM* /dev/serial/by-id/*); if ((${#ports[@]})); then ls -l -- "${ports[@]}"; else echo 'No USB serial devices detected'; fi;;
+  packages) printf '%s\n' "${CORE[@]}" "${DEBUG[@]}" "${SIGNAL[@]}" "${PCB[@]}" "${DESKTOP[@]}" "${KERNEL[@]}" arduino-cli gperf wget | sort -u;;
+  list) help_text; if [[ -x "$BASE/venv/platformio/bin/pio" ]]; then pio pkg list --global; fi;;
+  version|--version) echo "Nexus Development Manager v$VERSION";;
+  help|--help) help_text;;
+  *) fail 'Unknown command. Run nexus help';;
+esac

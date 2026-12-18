@@ -1,0 +1,9 @@
+# Build products and local environment state
+.pio/
+build/
+.venv/
+__pycache__/
+*.log
+.env
+*.key
+*.pem
